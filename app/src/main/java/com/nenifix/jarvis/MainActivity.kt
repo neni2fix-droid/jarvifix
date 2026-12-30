@@ -119,7 +119,36 @@ object SecretStore {
     fun clear(context: Context) { context.getSharedPreferences("jarvis_secure", Context.MODE_PRIVATE).edit().clear().apply() }
 }
 
-private suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String, memories: List<String>): String = withContext(Dispatchers.IO) {
+
+private suspend fun discoverMcpTools(endpoint: String): List<String> = withContext(Dispatchers.IO) {
+    fun post(payload: JSONObject, session: String? = null): Pair<JSONObject, String?> {
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection)
+        try {
+            conn.requestMethod = "POST"; conn.connectTimeout = 12000; conn.readTimeout = 20000; conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.setRequestProperty("Accept", "application/json, text/event-stream")
+            if (session != null) conn.setRequestProperty("MCP-Session-Id", session)
+            conn.outputStream.use { it.write(payload.toString().toByteArray()) }
+            val code = conn.responseCode
+            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() }
+            if (code !in 200..299) throw IllegalStateException("MCP HTTP $code: ${raw.take(240)}")
+            val jsonText = raw.lineSequence().firstOrNull { it.startsWith("data:") }?.removePrefix("data:")?.trim() ?: raw
+            return JSONObject(jsonText) to conn.getHeaderField("Mcp-Session-Id")
+        } finally { conn.disconnect() }
+    }
+    val init = JSONObject().put("jsonrpc","2.0").put("id",1).put("method","initialize")
+        .put("params", JSONObject().put("protocolVersion","2024-11-05").put("capabilities",JSONObject())
+            .put("clientInfo",JSONObject().put("name","NENIFIX JARVIS").put("version","0.2.0")))
+    val (initialized, session) = post(init)
+    if (initialized.has("error")) throw IllegalStateException(initialized.getJSONObject("error").optString("message","MCP initialize failed"))
+    val notification = JSONObject().put("jsonrpc","2.0").put("method","notifications/initialized")
+    try { post(notification, session) } catch (_: Exception) { }
+    val (listed, _) = post(JSONObject().put("jsonrpc","2.0").put("id",2).put("method","tools/list").put("params",JSONObject()), session)
+    if (listed.has("error")) throw IllegalStateException(listed.getJSONObject("error").optString("message","MCP tools/list failed"))
+    val tools = listed.optJSONObject("result")?.optJSONArray("tools") ?: JSONArray()
+    (0 until tools.length()).mapNotNull { i -> tools.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() } }
+}
+\nprivate suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String, memories: List<String>): String = withContext(Dispatchers.IO) {
     val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection)
     try {
         conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000
@@ -155,7 +184,7 @@ private fun JarvisApp(activity: MainActivity) {
     var apiKey by remember { mutableStateOf(SecretStore.read(context)) }
     var model by remember { mutableStateOf(context.getSharedPreferences("jarvis", 0).getString("model", "openai/gpt-4o-mini") ?: "openai/gpt-4o-mini") }
     var mcpUrl by remember { mutableStateOf(context.getSharedPreferences("jarvis", 0).getString("mcp_url", "") ?: "") }
-    var mcpStatus by remember { mutableStateOf("Not connected") }
+    var mcpStatus by remember { mutableStateOf("Not connected") }\n    var mcpTools by remember { mutableStateOf(emptyList<String>()) }
     val scope = rememberCoroutineScope()
     val speech = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
@@ -249,8 +278,18 @@ private fun JarvisApp(activity: MainActivity) {
                         Text("MCP CONNECTION", color = Cyan, fontSize = 12.sp)
                         Text("Endpoint saved for the next MCP transport integration. Only connect to servers you trust.", color = Muted, fontSize = 12.sp)
                         OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, modifier = Modifier.fillMaxWidth().padding(top=8.dp), label = { Text("MCP server URL") }, singleLine = true)
-                        Button(onClick = { context.getSharedPreferences("jarvis",0).edit().putString("mcp_url",mcpUrl.trim()).apply(); mcpStatus = if(mcpUrl.startsWith("https://")) "Endpoint saved · transport pending" else "Use an HTTPS endpoint" }, modifier = Modifier.padding(top=8.dp)) { Text("Save MCP endpoint") }
+                        Button(onClick = {
+                            context.getSharedPreferences("jarvis",0).edit().putString("mcp_url",mcpUrl.trim()).apply()
+                            if (!mcpUrl.startsWith("https://")) { mcpStatus = "Enter a valid HTTPS MCP endpoint" }
+                            else { scope.launch {
+                                mcpStatus = "Connecting and discovering tools…"
+                                try { mcpTools = discoverMcpTools(mcpUrl.trim()); mcpStatus = "Connected · ${mcpTools.size} tools discovered" }
+                                catch (e: Exception) { mcpStatus = "MCP error: ${e.message ?: "connection failed"}" }
+                            } }
+                        }, modifier = Modifier.padding(top=8.dp)) { Text("Connect and discover tools") }
                         Text(mcpStatus, color = Muted, fontSize = 11.sp)
+                        mcpTools.forEach { Text("•  " + it, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(top=5.dp)) }
+                        Text("Tool execution is not enabled in this build. Discovery does not grant a server permission to act on your phone.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top=8.dp))
                     }
                     Page.SETTINGS -> {
                         Text("AI PROVIDER", color = Cyan, fontSize = 12.sp, letterSpacing = 1.5.sp)
