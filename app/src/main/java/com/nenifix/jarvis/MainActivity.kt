@@ -119,7 +119,7 @@ object SecretStore {
     fun clear(context: Context) { context.getSharedPreferences("jarvis_secure", Context.MODE_PRIVATE).edit().clear().apply() }
 }
 
-private suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String): String = withContext(Dispatchers.IO) {
+private suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String, memories: List<String>): String = withContext(Dispatchers.IO) {
     val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection)
     try {
         conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000
@@ -128,7 +128,8 @@ private suspend fun askOpenRouter(apiKey: String, model: String, history: List<C
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("HTTP-Referer", "https://nenifix.com")
         conn.setRequestProperty("X-Title", "NENIFIX JARVIS Android")
-        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", "You are JARVIS, a precise, helpful personal assistant running in the user's Android phone. Be clear about actions you cannot perform. Never claim to have performed a phone action unless the Android app confirms it."))
+        val memoryContext = if (memories.isEmpty()) "" else "\nUser-approved long-term memory:\n" + memories.take(30).joinToString("\n- ", prefix = "- ")
+        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", "You are JARVIS, a precise, helpful personal assistant running in the user's Android phone. Be clear about actions you cannot perform. Never claim to have performed a phone action unless the Android app confirms it." + memoryContext))
         history.takeLast(24).forEach { messages.put(JSONObject().put("role", it.role).put("content", it.content)) }
         messages.put(JSONObject().put("role", "user").put("content", prompt))
         val body = JSONObject().put("model", model).put("messages", messages).put("temperature", 0.6)
@@ -208,7 +209,7 @@ private fun JarvisApp(activity: MainActivity) {
                                     busy = true; status = "SECURE REQUEST · OPENROUTER"
                                     scope.launch {
                                         try {
-                                            val reply = askOpenRouter(apiKey, model, old, prompt)
+                                            val reply = askOpenRouter(apiKey, model, old, prompt, memories)
                                             messages = messages + ChatMessage("assistant", reply); db.add("assistant", reply)
                                             activity.speak(reply)
                                             status = "CONNECTED · READY"
