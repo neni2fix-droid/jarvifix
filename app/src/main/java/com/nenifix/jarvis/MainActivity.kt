@@ -148,7 +148,7 @@ private suspend fun discoverMcpTools(endpoint: String): List<String> = withConte
     val tools = listed.optJSONObject("result")?.optJSONArray("tools") ?: JSONArray()
     (0 until tools.length()).mapNotNull { i -> tools.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() } }
 }
-\nprivate suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String, memories: List<String>): String = withContext(Dispatchers.IO) {
+private suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String, memories: List<String>): String = withContext(Dispatchers.IO) {
     val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection)
     try {
         conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000
@@ -184,7 +184,8 @@ private fun JarvisApp(activity: MainActivity) {
     var apiKey by remember { mutableStateOf(SecretStore.read(context)) }
     var model by remember { mutableStateOf(context.getSharedPreferences("jarvis", 0).getString("model", "openai/gpt-4o-mini") ?: "openai/gpt-4o-mini") }
     var mcpUrl by remember { mutableStateOf(context.getSharedPreferences("jarvis", 0).getString("mcp_url", "") ?: "") }
-    var mcpStatus by remember { mutableStateOf("Not connected") }\n    var mcpTools by remember { mutableStateOf(emptyList<String>()) }
+    var mcpStatus by remember { mutableStateOf("Not connected") }
+    var mcpTools by remember { mutableStateOf(emptyList<String>()) }
     val scope = rememberCoroutineScope()
     val speech = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
