@@ -15,6 +15,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,14 +33,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.KeyStore
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
@@ -50,14 +45,66 @@ private val Panel = Color(0xFF0D1928)
 private val Muted = Color(0xFF9AAFC0)
 
 class MainActivity : ComponentActivity() {
+    private val jarvisViewModel: JarvisViewModel by viewModels()
     private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsFailed = false
+    private var pendingSpeech: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        tts = TextToSpeech(this) {}
-        setContent { JarvisApp(this) }
+        tts = TextToSpeech(this) { status ->
+            runOnUiThread { onTtsInit(status) }
+        }
+        setContent { JarvisApp(this, jarvisViewModel) }
     }
+
+    private fun onTtsInit(status: Int) {
+        val engine = tts
+        if (status != TextToSpeech.SUCCESS || engine == null) {
+            ttsReady = false
+            ttsFailed = true
+            pendingSpeech = null
+            jarvisViewModel.reportSpeechError("Text-to-speech failed to initialize")
+            return
+        }
+        val languageResult = engine.setLanguage(Locale.getDefault()).let { result ->
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.US)
+            } else result
+        }
+        if (languageResult == TextToSpeech.LANG_MISSING_DATA || languageResult == TextToSpeech.LANG_NOT_SUPPORTED || languageResult < 0) {
+            ttsReady = false
+            ttsFailed = true
+            pendingSpeech = null
+            jarvisViewModel.reportSpeechError("Text-to-speech language is not available")
+            return
+        }
+        ttsReady = true
+        ttsFailed = false
+        pendingSpeech?.let { queued ->
+            pendingSpeech = null
+            speak(queued)
+        }
+    }
+
     override fun onDestroy() { tts?.shutdown(); super.onDestroy() }
-    fun speak(text: String) { tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis_reply") }
+
+    fun speak(text: String) {
+        if (text.isBlank()) return
+        if (ttsFailed) {
+            jarvisViewModel.reportSpeechError("Text-to-speech is unavailable")
+            return
+        }
+        if (!ttsReady) {
+            pendingSpeech = text
+            return
+        }
+        val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis_reply") ?: TextToSpeech.ERROR
+        if (result == TextToSpeech.ERROR) {
+            jarvisViewModel.reportSpeechError("Text-to-speech failed to speak the reply")
+        }
+    }
 }
 
 data class ChatMessage(val role: String, val content: String)
@@ -119,74 +166,26 @@ object SecretStore {
     fun clear(context: Context) { context.getSharedPreferences("jarvis_secure", Context.MODE_PRIVATE).edit().clear().apply() }
 }
 
-
-private suspend fun discoverMcpTools(endpoint: String): List<String> = withContext(Dispatchers.IO) {
-    fun post(payload: JSONObject, session: String? = null): Pair<JSONObject, String?> {
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection)
-        try {
-            conn.requestMethod = "POST"; conn.connectTimeout = 12000; conn.readTimeout = 20000; conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("Accept", "application/json, text/event-stream")
-            if (session != null) conn.setRequestProperty("MCP-Session-Id", session)
-            conn.outputStream.use { it.write(payload.toString().toByteArray()) }
-            val code = conn.responseCode
-            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() }
-            if (code !in 200..299) throw IllegalStateException("MCP HTTP $code: ${raw.take(240)}")
-            val jsonText = raw.lineSequence().firstOrNull { it.startsWith("data:") }?.removePrefix("data:")?.trim() ?: raw
-            return JSONObject(jsonText) to conn.getHeaderField("Mcp-Session-Id")
-        } finally { conn.disconnect() }
-    }
-    val init = JSONObject().put("jsonrpc","2.0").put("id",1).put("method","initialize")
-        .put("params", JSONObject().put("protocolVersion","2024-11-05").put("capabilities",JSONObject())
-            .put("clientInfo",JSONObject().put("name","NENIFIX JARVIS").put("version","0.2.0")))
-    val (initialized, session) = post(init)
-    if (initialized.has("error")) throw IllegalStateException(initialized.getJSONObject("error").optString("message","MCP initialize failed"))
-    val notification = JSONObject().put("jsonrpc","2.0").put("method","notifications/initialized")
-    try { post(notification, session) } catch (_: Exception) { }
-    val (listed, _) = post(JSONObject().put("jsonrpc","2.0").put("id",2).put("method","tools/list").put("params",JSONObject()), session)
-    if (listed.has("error")) throw IllegalStateException(listed.getJSONObject("error").optString("message","MCP tools/list failed"))
-    val tools = listed.optJSONObject("result")?.optJSONArray("tools") ?: JSONArray()
-    (0 until tools.length()).mapNotNull { i -> tools.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() } }
-}
-private suspend fun askOpenRouter(apiKey: String, model: String, history: List<ChatMessage>, prompt: String, memories: List<String>): String = withContext(Dispatchers.IO) {
-    val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection)
-    try {
-        conn.requestMethod = "POST"; conn.connectTimeout = 20000; conn.readTimeout = 60000
-        conn.doOutput = true
-        conn.setRequestProperty("Authorization", "Bearer $apiKey")
-        conn.setRequestProperty("Content-Type", "application/json")
-        conn.setRequestProperty("HTTP-Referer", "https://nenifix.com")
-        conn.setRequestProperty("X-Title", "NENIFIX JARVIS Android")
-        val memoryContext = if (memories.isEmpty()) "" else "\nUser-approved long-term memory:\n" + memories.take(30).joinToString("\n- ", prefix = "- ")
-        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", "You are JARVIS, a precise, helpful personal assistant running in the user's Android phone. Be clear about actions you cannot perform. Never claim to have performed a phone action unless the Android app confirms it." + memoryContext))
-        history.takeLast(24).forEach { messages.put(JSONObject().put("role", it.role).put("content", it.content)) }
-        messages.put(JSONObject().put("role", "user").put("content", prompt))
-        val body = JSONObject().put("model", model).put("messages", messages).put("temperature", 0.6)
-        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val raw = stream.bufferedReader().use { it.readText() }
-        if (code !in 200..299) throw IllegalStateException("Provider error $code: " + (try { JSONObject(raw).optString("error") } catch (_: Exception) { raw.take(300) }))
-        JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-    } finally { conn.disconnect() }
-}
-
 @Composable
-private fun JarvisApp(activity: MainActivity) {
+private fun JarvisApp(activity: MainActivity, viewModel: JarvisViewModel) {
     val context = activity
-    val db = remember { HistoryDb(context) }
     var page by remember { mutableStateOf(Page.CHAT) }
-    var messages by remember { mutableStateOf(db.messages()) }
-    var memories by remember { mutableStateOf(db.memories()) }
+    val messages = viewModel.messages
+    val memories = viewModel.memories
     var input by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("LOCAL MODE · READY") }
+    val busy = viewModel.busy
+    val status = viewModel.status
     var apiKey by remember { mutableStateOf(SecretStore.read(context)) }
     var model by remember { mutableStateOf(context.getSharedPreferences("jarvis", 0).getString("model", "openai/gpt-4o-mini") ?: "openai/gpt-4o-mini") }
     var mcpUrl by remember { mutableStateOf(context.getSharedPreferences("jarvis", 0).getString("mcp_url", "") ?: "") }
-    var mcpStatus by remember { mutableStateOf("Not connected") }
-    var mcpTools by remember { mutableStateOf(emptyList<String>()) }
-    val scope = rememberCoroutineScope()
+    val mcpStatus = viewModel.mcpStatus
+    val mcpTools = viewModel.mcpTools
+    val speechCue = viewModel.speechCue
+    LaunchedEffect(speechCue?.id) {
+        val cue = speechCue ?: return@LaunchedEffect
+        activity.speak(cue.text)
+        viewModel.consumeSpeechCue()
+    }
     val speech = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         if (!spoken.isNullOrBlank()) input = spoken
@@ -226,33 +225,15 @@ private fun JarvisApp(activity: MainActivity) {
                             OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.weight(1f), placeholder = { Text("Ask JARVIS…") }, maxLines = 4)
                             IconButton(onClick = {
                                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply { putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM); putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to JARVIS") }
-                                try { speech.launch(intent) } catch (_: Exception) { status = "Speech recognition unavailable" }
+                                try { speech.launch(intent) } catch (_: Exception) { viewModel.updateStatus("Speech recognition unavailable") }
                             }) { Text("🎙") }
                             IconButton(enabled = !busy && input.isNotBlank(), onClick = {
                                 val prompt = input.trim(); input = ""
-                                val old = messages
-                                messages = old + ChatMessage("user", prompt); db.add("user", prompt)
-                                if (apiKey.isBlank()) {
-                                    val reply = "AI provider is not configured. Open Settings and add your OpenRouter API key. Your conversation is saved on this device."
-                                    messages = messages + ChatMessage("assistant", reply); db.add("assistant", reply)
-                                } else {
-                                    busy = true; status = "SECURE REQUEST · OPENROUTER"
-                                    scope.launch {
-                                        try {
-                                            val reply = askOpenRouter(apiKey, model, old, prompt, memories)
-                                            messages = messages + ChatMessage("assistant", reply); db.add("assistant", reply)
-                                            activity.speak(reply)
-                                            status = "CONNECTED · READY"
-                                        } catch (e: Exception) {
-                                            val error = "Request failed: " + (e.message ?: "unknown error")
-                                            messages = messages + ChatMessage("assistant", error); db.add("assistant", error); status = "REQUEST ERROR"
-                                        } finally { busy = false }
-                                    }
-                                }
+                                viewModel.sendChat(prompt, apiKey, model)
                             }) { Text("➤", color = Cyan) }
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { db.clearChat(); messages = emptyList() }) { Text("Clear conversation", color = Muted, fontSize = 11.sp) }
+                            TextButton(onClick = { viewModel.clearChat() }) { Text("Clear conversation", color = Muted, fontSize = 11.sp) }
                         }
                     }
                     Page.MEMORY -> {
@@ -260,11 +241,11 @@ private fun JarvisApp(activity: MainActivity) {
                         Text("Stored locally on this device. Add only information you want JARVIS to retain.", color = Muted, fontSize = 12.sp)
                         var memoryInput by remember { mutableStateOf("") }
                         OutlinedTextField(value = memoryInput, onValueChange = { memoryInput = it }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp), label = { Text("Memory note") })
-                        Button(onClick = { if(memoryInput.isNotBlank()) { db.addMemory(memoryInput.trim()); memories = db.memories(); memoryInput = "" } }, modifier = Modifier.padding(top = 8.dp)) { Text("Save memory") }
+                        Button(onClick = { if(memoryInput.isNotBlank()) { viewModel.addMemory(memoryInput.trim()); memoryInput = "" } }, modifier = Modifier.padding(top = 8.dp)) { Text("Save memory") }
                         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 12.dp)) {
                             items(memories) { note -> Surface(Modifier.fillMaxWidth().padding(vertical = 4.dp), color = Panel, shape = RoundedCornerShape(10.dp)) { Text(note, Modifier.padding(12.dp)) } }
                         }
-                        TextButton(onClick = { db.clearMemories(); memories = emptyList() }) { Text("Delete all memories", color = Color(0xFFFF9B9B)) }
+                        TextButton(onClick = { viewModel.clearMemories() }) { Text("Delete all memories", color = Color(0xFFFF9B9B)) }
                     }
                     Page.TOOLS -> {
                         Text("PHONE CONTROL", color = Cyan, fontSize = 12.sp, letterSpacing = 1.5.sp)
@@ -281,12 +262,8 @@ private fun JarvisApp(activity: MainActivity) {
                         OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, modifier = Modifier.fillMaxWidth().padding(top=8.dp), label = { Text("MCP server URL") }, singleLine = true)
                         Button(onClick = {
                             context.getSharedPreferences("jarvis",0).edit().putString("mcp_url",mcpUrl.trim()).apply()
-                            if (!mcpUrl.startsWith("https://")) { mcpStatus = "Enter a valid HTTPS MCP endpoint" }
-                            else { scope.launch {
-                                mcpStatus = "Connecting and discovering tools…"
-                                try { mcpTools = discoverMcpTools(mcpUrl.trim()); mcpStatus = "Connected · ${mcpTools.size} tools discovered" }
-                                catch (e: Exception) { mcpStatus = "MCP error: ${e.message ?: "connection failed"}" }
-                            } }
+                            if (!mcpUrl.startsWith("https://")) { viewModel.discoverMcpInvalidUrl() }
+                            else { viewModel.discoverMcp(mcpUrl.trim()) }
                         }, modifier = Modifier.padding(top=8.dp)) { Text("Connect and discover tools") }
                         Text(mcpStatus, color = Muted, fontSize = 11.sp)
                         mcpTools.forEach { Text("•  " + it, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(top=5.dp)) }
@@ -298,7 +275,7 @@ private fun JarvisApp(activity: MainActivity) {
                         var keyDraft by remember(apiKey) { mutableStateOf(apiKey) }
                         OutlinedTextField(value = keyDraft, onValueChange = { keyDraft = it }, modifier = Modifier.fillMaxWidth().padding(top=12.dp), label = { Text("OpenRouter API key") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
                         OutlinedTextField(value = model, onValueChange = { model = it }, modifier = Modifier.fillMaxWidth().padding(top=8.dp), label = { Text("Model ID") }, singleLine = true)
-                        Button(onClick = { apiKey = keyDraft.trim(); if(apiKey.isBlank()) SecretStore.clear(context) else SecretStore.save(context, apiKey); context.getSharedPreferences("jarvis",0).edit().putString("model",model.trim()).apply(); status = "SETTINGS SAVED" }, modifier = Modifier.fillMaxWidth().padding(top=10.dp)) { Text("Save provider settings") }
+                        Button(onClick = { apiKey = keyDraft.trim(); if(apiKey.isBlank()) SecretStore.clear(context) else SecretStore.save(context, apiKey); context.getSharedPreferences("jarvis",0).edit().putString("model",model.trim()).apply(); viewModel.updateStatus("SETTINGS SAVED") }, modifier = Modifier.fillMaxWidth().padding(top=10.dp)) { Text("Save provider settings") }
                         Text("The API key is encrypted with Android Keystore and stays on this device. Requests go directly to OpenRouter.", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top=8.dp))
                         HorizontalDivider(Modifier.padding(vertical=18.dp), color = Color(0xFF243447))
                         Text("APP & PRIVACY", color = Cyan, fontSize = 12.sp, letterSpacing = 1.5.sp)
